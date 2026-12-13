@@ -213,14 +213,25 @@ app.post("/api/log-entry", async (req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/verify-key", async (req, res) => {
-  const key = String(req.body.key || "").trim();
-  const deviceInfo = String(req.body.deviceInfo || "Unknown Device");
+async function handleVerifyKeyRequest(req, res) {
+  const body = req.body || {};
+  const key = String(body.key || "").trim();
+  const deviceInfo = String(body.deviceInfo || body.device_id || "Unknown Device").trim();
   const ip =
-    String(req.body.ip || "") ||
+    String(body.ip || "") ||
     req.headers["x-forwarded-for"]?.toString().split(",")[0]?.trim() ||
     req.socket?.remoteAddress ||
     "Unknown";
+
+  if (!key) {
+    return res.status(400).json({
+      valid: false,
+      status: "EMPTY",
+      message: "کلید لایسنس خالی است.",
+      messageEn: "License key is empty.",
+      messageFa: "کلید لایسنس خالی است."
+    });
+  }
 
   const keys = readKeys();
   const record = keys[key];
@@ -235,6 +246,7 @@ app.post("/api/verify-key", async (req, res) => {
     return res.status(401).json({
       valid: false,
       status: "INVALID",
+      message: "کلید واردشده اشتباه است یا در سیستم وجود ندارد.",
       messageEn: "Invalid license key.",
       messageFa: "کلید واردشده اشتباه است."
     });
@@ -250,6 +262,7 @@ app.post("/api/verify-key", async (req, res) => {
     return res.status(403).json({
       valid: false,
       status: "CLOSED",
+      message: "این کلید بسته شده است.",
       messageEn: "License key is disabled.",
       messageFa: "این کلید بسته شده است."
     });
@@ -266,7 +279,9 @@ app.post("/api/verify-key", async (req, res) => {
     return res.status(402).json({
       valid: false,
       status: "EXPIRED",
+      remaining: "0d 0h 0m",
       remainingFormatted: "0d 0h 0m",
+      message: "زمان اعتبار کلید شما تمام شده است.",
       messageEn: "License time has expired.",
       messageFa: "زمان اعتبار کلید شما تمام شده است."
     });
@@ -281,16 +296,23 @@ app.post("/api/verify-key", async (req, res) => {
       `• IP: ${ip}`
   );
 
-  return res.json({
+  return res.status(200).json({
     valid: true,
     status: "ACTIVE",
+    message: "لایسنس با موفقیت تایید شد.",
     plan: record.plan || "VIP",
     binName: record.binFile || "default_profile.bin",
     expiresAt: record.expiresAt,
+    expires_at: record.expiresAt,
+    remaining: remText,
+    remaining_text: remText,
     remainingSeconds: Math.floor(remainingMs / 1000),
     remainingFormatted: remText
   });
-});
+}
+
+app.post("/api/verify-key", handleVerifyKeyRequest);
+app.post("/api/verify", handleVerifyKeyRequest);
 
 app.get("/api/bin/:filename", (req, res) => {
   const safeName = path.basename(req.params.filename);
