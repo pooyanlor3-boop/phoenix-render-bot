@@ -42,7 +42,9 @@ if (!fs.existsSync(defaultBinPath)) {
   fs.writeFileSync(defaultBinPath, Buffer.from("PHOENIX_CLOUD_BIN_V1", "utf8"));
 }
 
-const adminStates = new Map();
+// state per admin userId:
+// { action: 'CHECK'|'CLOSE'|'OPEN'|'DELETE'|'RENEW'|'ADD'|'SUB', targetKey?: string, days: number, hours: number, mins: number }
+const adminFlows = new Map();
 
 function readKeys() {
   const raw = JSON.parse(fs.readFileSync(KEYS_FILE, "utf8"));
@@ -60,7 +62,7 @@ function writeKeys(data) {
 
 function formatRemaining(expiresAt) {
   const diffMs = Number(expiresAt || 0) - Date.now();
-  if (diffMs <= 0) return "Expired (0m)";
+  if (diffMs <= 0) return "0d 0h 0m (Expired)";
   const totalMins = Math.floor(diffMs / 60000);
   const days = Math.floor(totalMins / (60 * 24));
   const hours = Math.floor((totalMins % (60 * 24)) / 60);
@@ -68,17 +70,8 @@ function formatRemaining(expiresAt) {
   return `${days}d ${hours}h ${mins}m`;
 }
 
-function parseDurationToMs(input) {
-  const s = String(input || "").trim().toLowerCase();
-  const match = s.match(/^(\d+)\s*(m|h|d)$/);
-  if (!match) return null;
-  const val = parseInt(match[1], 10);
-  const unit = match[2];
-  if (val <= 0) return null;
-  if (unit === "m") return val * 60 * 1000;
-  if (unit === "h") return val * 60 * 60 * 1000;
-  if (unit === "d") return val * 24 * 60 * 60 * 1000;
-  return null;
+function durationToMs(days = 0, hours = 0, mins = 0) {
+  return ((days * 24 + hours) * 60 + mins) * 60 * 1000;
 }
 
 async function telegramApi(method, payload) {
@@ -99,46 +92,83 @@ async function sendToLogGroup(text) {
   }).catch(() => {});
 }
 
-const mainReplyKeyboard = {
-  keyboard: [
-    [{ text: "🔑 ساخت کلید" }, { text: "🔍 بررسی کلید" }],
-    [{ text: "⏳ تمدید کلید" }, { text: "➕ افزودن زمان" }],
-    [{ text: "➖ کم کردن زمان" }, { text: "🚫 بستن کلید" }],
-    [{ text: "📋 لیست کلیدها" }, { text: "📦 وضعیت BIN" }]
-  ],
-  resize_keyboard: true
-};
-
-const mainInlineKeyboard = {
-  inline_keyboard: [
-    [
-      { text: "🔑 ساخت کلید (7d)", callback_data: "cmd_genkey_7d" },
-      { text: "🔍 بررسی کلید", callback_data: "cmd_ask_check" }
-    ],
-    [
-      { text: "⏳ تمدید (+7d)", callback_data: "cmd_ask_renew" },
-      { text: "🚫 بستن کلید", callback_data: "cmd_ask_close" }
-    ],
-    [
-      { text: "📋 لیست کلیدها", callback_data: "cmd_keys" },
-      { text: "📦 وضعیت BIN", callback_data: "cmd_bininfo" }
+function buildMainInlineKeyboard() {
+  return {
+    inline_keyboard: [
+      [
+        { text: "🔑 ساخت کلید", callback_data: "menu_gen" },
+        { text: "🔍 بررسی کلید", callback_data: "menu_check" }
+      ],
+      [
+        { text: "⏳ تمدید کلید", callback_data: "menu_renew" },
+        { text: "➕ افزودن زمان", callback_data: "menu_add" }
+      ],
+      [
+        { text: "➖ کم کردن زمان", callback_data: "menu_sub" },
+        { text: "🚫 بستن کلید", callback_data: "menu_close" }
+      ],
+      [
+        { text: "🔓 باز کردن کلید", callback_data: "menu_open" },
+        { text: "🗑 حذف کلید", callback_data: "menu_del" }
+      ],
+      [
+        { text: "📋 لیست کلیدها", callback_data: "menu_keys" },
+        { text: "📦 وضعیت BIN", callback_data: "menu_bin" }
+      ]
     ]
-  ]
-};
-
-async function sendPanelMessage(chatId, text) {
-  await telegramApi("sendMessage", {
-    chat_id: chatId,
-    text,
-    reply_markup: mainInlineKeyboard
-  });
+  };
 }
 
-async function sendMenuKeyboardMessage(chatId, text) {
+function buildKeyPickerKeyboard(prefix) {
+  const keys = Object.keys(readKeys());
+  const rows = keys.slice(0, 12).map((k) => [
+    { text: k, callback_data: `${prefix}:${k}` }
+  ]);
+  rows.push([{ text: "⬅️ بازگشت به منوی اصلی", callback_data: "menu_home" }]);
+  return { inline_keyboard: rows };
+}
+
+function buildTimeBuilderKeyboard(flow) {
+  const { days, hours, mins } = flow;
+  return {
+    inline_keyboard: [
+      [
+        { text: "روز -1", callback_data: "t_d_-1" },
+        { text: `📅 ${days} روز`, callback_data: "t_noop" },
+        { text: "روز +1", callback_data: "t_d_+1" },
+        { text: "روز +7", callback_data: "t_d_+7" }
+      ],
+      [
+        { text: "ساعت -1", callback_data: "t_h_-1" },
+        { text: `🕒 ${hours} ساعت`, callback_data: "t_noop" },
+        { text: "ساعت +1", callback_data: "t_h_+1" },
+        { text: "ساعت +2", callback_data: "t_h_+2" }
+      ],
+      [
+        { text: "دقیقه 0", callback_data: "t_m_set0" },
+        { text: "دقیقه 15", callback_data: "t_m_set15" },
+        { text: "دقیقه 30", callback_data: "t_m_set30" },
+        { text: "دقیقه 60", callback_data: "t_m_set60" }
+      ],
+      [
+        { text: "دقیقه -5", callback_data: "t_m_-5" },
+        { text: `⏱ ${mins} دقیقه`, callback_data: "t_noop" },
+        { text: "دقیقه +5", callback_data: "t_m_+5" },
+        { text: "دقیقه +10", callback_data: "t_m_+10" }
+      ],
+      [
+        { text: "✅ تایید و اجرا", callback_data: "t_apply" },
+        { text: "⬅️ منو", callback_data: "menu_home" }
+      ]
+    ]
+  };
+}
+
+async function sendMainMenu(chatId, text = "منوی کامل مدیریت لایسنس و BIN:") {
   await telegramApi("sendMessage", {
     chat_id: chatId,
     text,
-    reply_markup: mainReplyKeyboard
+    reply_markup: buildMainInlineKeyboard()
   });
 }
 
@@ -151,7 +181,6 @@ app.get("/health", (req, res) => {
   res.json({ ok: true, botConfigured: Boolean(BOT_TOKEN) });
 });
 
-// لاگ ورود کاربر به اپ اندروید
 app.post("/api/log-entry", async (req, res) => {
   const {
     deviceName = "Unknown Device",
@@ -184,7 +213,6 @@ app.post("/api/log-entry", async (req, res) => {
   res.json({ ok: true });
 });
 
-// بررسی کلید و ارسال نتیجه به گروه لاگ
 app.post("/api/verify-key", async (req, res) => {
   const key = String(req.body.key || "").trim();
   const deviceInfo = String(req.body.deviceInfo || "Unknown Device");
@@ -214,7 +242,7 @@ app.post("/api/verify-key", async (req, res) => {
 
   if (!record.active) {
     await sendToLogGroup(
-      `🚫 تلاش با کلید بسته/غیرفعال\n` +
+      `🚫 تلاش با کلید بسته\n` +
         `• کلید: ${key}\n` +
         `• دستگاه: ${deviceInfo}\n` +
         `• IP: ${ip}`
@@ -223,14 +251,14 @@ app.post("/api/verify-key", async (req, res) => {
       valid: false,
       status: "CLOSED",
       messageEn: "License key is disabled.",
-      messageFa: "این کلید بسته و غیرفعال شده است."
+      messageFa: "این کلید بسته شده است."
     });
   }
 
   const remainingMs = Number(record.expiresAt || 0) - Date.now();
   if (remainingMs <= 0) {
     await sendToLogGroup(
-      `⌛ تلاش با کلید منقضی‌شده\n` +
+      `⌛ تلاش با کلید بدون تایم (منقضی)\n` +
         `• کلید: ${key}\n` +
         `• دستگاه: ${deviceInfo}\n` +
         `• IP: ${ip}`
@@ -274,227 +302,265 @@ app.get("/api/bin/:filename", (req, res) => {
   return res.sendFile(filePath);
 });
 
-async function createNewKey(chatId, durationStr = "7d") {
-  const durMs = parseDurationToMs(durationStr) || 7 * 24 * 60 * 60 * 1000;
+async function finalizeCreatedKey(chatId, days, hours, mins) {
+  const ms = durationToMs(days, hours, mins) || durationToMs(7, 0, 0);
   const newKey = generateKeyCode();
   const keys = readKeys();
   keys[newKey] = {
     active: true,
     plan: "VIP",
     binFile: "default_profile.bin",
-    expiresAt: Date.now() + durMs
+    expiresAt: Date.now() + ms
   };
   writeKeys(keys);
-  await sendPanelMessage(
+  await sendMainMenu(
     chatId,
-    `🔑 کلید جدید ساخته شد:\n${newKey}\n⏳ اعتبار: ${formatRemaining(keys[newKey].expiresAt)}`
+    `🔑 کلید جدید ساخته شد:\n${newKey}\n⏳ اعتبار اولیه: ${formatRemaining(keys[newKey].expiresAt)}`
   );
-}
-
-async function applyPendingAction(chatId, userId, text) {
-  const state = adminStates.get(userId);
-  if (!state) return false;
-
-  const keys = readKeys();
-
-  if (state.step === "CHECK_KEY") {
-    adminStates.delete(userId);
-    const k = text.trim();
-    const rec = keys[k];
-    if (!rec) {
-      await sendPanelMessage(chatId, `کلید ${k} پیدا نشد.`);
-    } else {
-      await sendPanelMessage(
-        chatId,
-        `🔍 وضعیت کلید:\n• کلید: ${k}\n• وضعیت: ${rec.active ? "فعال ✅" : "بسته 🚫"}\n• زمان باقی‌مانده: ${formatRemaining(rec.expiresAt)}`
-      );
-    }
-    return true;
-  }
-
-  if (state.step === "CLOSE_KEY") {
-    adminStates.delete(userId);
-    const k = text.trim();
-    if (!keys[k]) {
-      await sendPanelMessage(chatId, `کلید ${k} وجود ندارد.`);
-    } else {
-      keys[k].active = false;
-      writeKeys(keys);
-      await sendPanelMessage(chatId, `🚫 کلید بسته شد:\n${k}`);
-    }
-    return true;
-  }
-
-  if (state.step === "RENEW_KEY") {
-    adminStates.delete(userId);
-    const parts = text.trim().split(/\s+/);
-    const k = parts[0];
-    const dur = parseDurationToMs(parts[1] || "7d") || 7 * 24 * 60 * 60 * 1000;
-    if (!keys[k]) {
-      await sendPanelMessage(chatId, `کلید ${k} وجود ندارد.`);
-    } else {
-      const base = Math.max(Date.now(), Number(keys[k].expiresAt || Date.now()));
-      keys[k].expiresAt = base + dur;
-      keys[k].active = true;
-      writeKeys(keys);
-      await sendPanelMessage(
-        chatId,
-        `⏳ کلید تمدید شد:\n${k}\nزمان جدید: ${formatRemaining(keys[k].expiresAt)}`
-      );
-    }
-    return true;
-  }
-
-  if (state.step === "ADD_TIME") {
-    adminStates.delete(userId);
-    const parts = text.trim().split(/\s+/);
-    const k = parts[0];
-    const dur = parseDurationToMs(parts[1] || "");
-    if (!keys[k] || !dur) {
-      await sendPanelMessage(chatId, "فرمت صحیح: کلید + فاصله + زمان (مثال: NO.ROOT... 2d یا 5h یا 30m)");
-    } else {
-      const base = Math.max(Date.now(), Number(keys[k].expiresAt || Date.now()));
-      keys[k].expiresAt = base + dur;
-      writeKeys(keys);
-      await sendPanelMessage(
-        chatId,
-        `➕ زمان اضافه شد:\n${k}\nباقیمانده: ${formatRemaining(keys[k].expiresAt)}`
-      );
-    }
-    return true;
-  }
-
-  if (state.step === "SUB_TIME") {
-    adminStates.delete(userId);
-    const parts = text.trim().split(/\s+/);
-    const k = parts[0];
-    const dur = parseDurationToMs(parts[1] || "");
-    if (!keys[k] || !dur) {
-      await sendPanelMessage(chatId, "فرمت صحیح: کلید + فاصله + زمان (مثال: NO.ROOT... 1d یا 3h)");
-    } else {
-      keys[k].expiresAt = Math.max(Date.now(), Number(keys[k].expiresAt || Date.now()) - dur);
-      writeKeys(keys);
-      await sendPanelMessage(
-        chatId,
-        `➖ زمان کم شد:\n${k}\nباقیمانده: ${formatRemaining(keys[k].expiresAt)}`
-      );
-    }
-    return true;
-  }
-
-  return false;
-}
-
-async function handleTextCommand(chatId, userId, rawText) {
-  const text = rawText.trim();
-
-  if (await applyPendingAction(chatId, userId, text)) return;
-
-  if (text === "/start" || text === "/menu") {
-    await sendMenuKeyboardMessage(chatId, "منوی کیبوردی مدیریت کلید و BIN فعال شد.");
-    await sendPanelMessage(chatId, "پنل سریع مدیریت:");
-    return;
-  }
-
-  if (text === "🔑 ساخت کلید" || text === "/genkey") {
-    await createNewKey(chatId, "7d");
-    return;
-  }
-
-  if (text.startsWith("/genkey ")) {
-    await createNewKey(chatId, text.split(/\s+/)[1]);
-    return;
-  }
-
-  if (text === "🔍 بررسی کلید" || text === "/check") {
-    adminStates.set(userId, { step: "CHECK_KEY" });
-    await telegramApi("sendMessage", { chat_id: chatId, text: "کلید مورد نظر را بفرست:" });
-    return;
-  }
-
-  if (text === "⏳ تمدید کلید" || text === "/renew") {
-    adminStates.set(userId, { step: "RENEW_KEY" });
-    await telegramApi("sendMessage", {
-      chat_id: chatId,
-      text: "کلید و مدت تمدید را بفرست (مثال: NO.ROOT.XXXX.XXXX.XXXX.XXXX 7d):"
-    });
-    return;
-  }
-
-  if (text === "➕ افزودن زمان" || text === "/addtime") {
-    adminStates.set(userId, { step: "ADD_TIME" });
-    await telegramApi("sendMessage", {
-      chat_id: chatId,
-      text: "کلید و زمان افزودن را بفرست (مثال: NO.ROOT.XXXX.XXXX.XXXX.XXXX 2d یا 12h):"
-    });
-    return;
-  }
-
-  if (text === "➖ کم کردن زمان" || text === "/subtime") {
-    adminStates.set(userId, { step: "SUB_TIME" });
-    await telegramApi("sendMessage", {
-      chat_id: chatId,
-      text: "کلید و زمان کسر را بفرست (مثال: NO.ROOT.XXXX.XXXX.XXXX.XXXX 1d یا 6h):"
-    });
-    return;
-  }
-
-  if (text === "🚫 بستن کلید" || text === "/closekey") {
-    adminStates.set(userId, { step: "CLOSE_KEY" });
-    await telegramApi("sendMessage", { chat_id: chatId, text: "کلیدی که می‌خواهی بسته شود را بفرست:" });
-    return;
-  }
-
-  if (text === "📋 لیست کلیدها" || text === "/keys") {
-    const keys = readKeys();
-    const entries = Object.entries(keys);
-    if (!entries.length) {
-      await sendPanelMessage(chatId, "هیچ کلیدی ثبت نشده است.");
-    } else {
-      const formatted = entries
-        .map(([k, v]) => `• ${k} | ${v.active ? "فعال" : "بسته"} | ${formatRemaining(v.expiresAt)}`)
-        .join("\n");
-      await sendPanelMessage(chatId, `لیست کلیدها:\n${formatted}`);
-    }
-    return;
-  }
-
-  if (text === "📦 وضعیت BIN" || text === "/bininfo") {
-    const exists = fs.existsSync(defaultBinPath);
-    const size = exists ? fs.statSync(defaultBinPath).size : 0;
-    await sendPanelMessage(
-      chatId,
-      `فایل BIN فعلی: default_profile.bin\nوضعیت: ${exists ? "موجود ✅" : "ناموجود ❌"}\nحجم: ${size} بایت\n\nبرای آپلود BIN جدید، یک فایل در چت بفرست.`
-    );
-  }
 }
 
 app.post("/telegram/webhook", async (req, res) => {
   res.sendStatus(200);
 
-  const callbackQuery = req.body?.callback_query;
-  if (callbackQuery) {
-    const chatId = String(callbackQuery.message?.chat?.id || "");
-    const userId = String(callbackQuery.from?.id || "");
-    const data = String(callbackQuery.data || "");
+  const cb = req.body?.callback_query;
+  if (cb) {
+    const chatId = String(cb.message?.chat?.id || "");
+    const userId = String(cb.from?.id || "");
+    const data = String(cb.data || "");
 
     if (ADMIN_ID && userId !== ADMIN_ID) {
       await telegramApi("answerCallbackQuery", {
-        callback_query_id: callbackQuery.id,
-        text: "دسترسی ادمین ندارید",
+        callback_query_id: cb.id,
+        text: "فقط ادمین دسترسی دارد",
         show_alert: true
       });
       return;
     }
 
-    await telegramApi("answerCallbackQuery", { callback_query_id: callbackQuery.id });
+    await telegramApi("answerCallbackQuery", { callback_query_id: cb.id });
 
-    if (data === "cmd_genkey_7d") await createNewKey(chatId, "7d");
-    else if (data === "cmd_ask_check") await handleTextCommand(chatId, userId, "/check");
-    else if (data === "cmd_ask_renew") await handleTextCommand(chatId, userId, "/renew");
-    else if (data === "cmd_ask_close") await handleTextCommand(chatId, userId, "/closekey");
-    else if (data === "cmd_keys") await handleTextCommand(chatId, userId, "/keys");
-    else if (data === "cmd_bininfo") await handleTextCommand(chatId, userId, "/bininfo");
+    if (data === "menu_home") {
+      adminFlows.delete(userId);
+      await sendMainMenu(chatId);
+      return;
+    }
+
+    if (data === "menu_gen") {
+      await telegramApi("sendMessage", { chat_id: chatId, text: "در حال ساخت کلید جدید..." });
+      await finalizeCreatedKey(chatId, 7, 0, 0);
+      return;
+    }
+
+    if (data === "menu_check") {
+      adminFlows.set(userId, { action: "CHECK", days: 0, hours: 0, mins: 0 });
+      await telegramApi("sendMessage", {
+        chat_id: chatId,
+        text: "یکی از کلیدهای زیر را لمس کن تا وضعیت و تایمش بررسی شود:",
+        reply_markup: buildKeyPickerKeyboard("pick_CHECK")
+      });
+      return;
+    }
+
+    if (data === "menu_close") {
+      adminFlows.set(userId, { action: "CLOSE", days: 0, hours: 0, mins: 0 });
+      await telegramApi("sendMessage", {
+        chat_id: chatId,
+        text: "کلیدی که می‌خواهی بسته شود را انتخاب کن:",
+        reply_markup: buildKeyPickerKeyboard("pick_CLOSE")
+      });
+      return;
+    }
+
+    if (data === "menu_open") {
+      adminFlows.set(userId, { action: "OPEN", days: 0, hours: 0, mins: 0 });
+      await telegramApi("sendMessage", {
+        chat_id: chatId,
+        text: "کلیدی که می‌خواهی باز شود را انتخاب کن:",
+        reply_markup: buildKeyPickerKeyboard("pick_OPEN")
+      });
+      return;
+    }
+
+    if (data === "menu_del") {
+      adminFlows.set(userId, { action: "DELETE", days: 0, hours: 0, mins: 0 });
+      await telegramApi("sendMessage", {
+        chat_id: chatId,
+        text: "کلیدی که می‌خواهی کامل حذف شود را انتخاب کن:",
+        reply_markup: buildKeyPickerKeyboard("pick_DELETE")
+      });
+      return;
+    }
+
+    if (data === "menu_renew" || data === "menu_add" || data === "menu_sub") {
+      const action = data === "menu_renew" ? "RENEW" : data === "menu_add" ? "ADD" : "SUB";
+      adminFlows.set(userId, {
+        action,
+        targetKey: null,
+        days: action === "RENEW" ? 7 : 0,
+        hours: 0,
+        mins: 0
+      });
+      await telegramApi("sendMessage", {
+        chat_id: chatId,
+        text: "ابتدا کلید مورد نظر را انتخاب کن:",
+        reply_markup: buildKeyPickerKeyboard(`pick_${action}`)
+      });
+      return;
+    }
+
+    if (data.startsWith("pick_")) {
+      const rest = data.slice(5);
+      const sep = rest.indexOf(":");
+      const action = rest.slice(0, sep);
+      const key = rest.slice(sep + 1);
+      const keys = readKeys();
+      const rec = keys[key];
+
+      if (!rec) {
+        await sendMainMenu(chatId, "کلید پیدا نشد.");
+        return;
+      }
+
+      if (action === "CHECK") {
+        adminFlows.delete(userId);
+        await sendMainMenu(
+          chatId,
+          `🔍 وضعیت کلید:\n• کلید: ${key}\n• وضعیت: ${rec.active ? "فعال ✅" : "بسته 🚫"}\n• تایم باقی‌مانده: ${formatRemaining(rec.expiresAt)}`
+        );
+      } else if (action === "CLOSE") {
+        adminFlows.delete(userId);
+        keys[key].active = false;
+        writeKeys(keys);
+        await sendMainMenu(chatId, `🚫 کلید بسته شد:\n${key}`);
+      } else if (action === "OPEN") {
+        adminFlows.delete(userId);
+        keys[key].active = true;
+        writeKeys(keys);
+        await sendMainMenu(chatId, `🔓 کلید باز شد:\n${key}\n• تایم باقی‌مانده: ${formatRemaining(keys[key].expiresAt)}`);
+      } else if (action === "DELETE") {
+        adminFlows.delete(userId);
+        delete keys[key];
+        writeKeys(keys);
+        await sendMainMenu(chatId, `🗑 کلید حذف شد:\n${key}`);
+      } else if (action === "RENEW" || action === "ADD" || action === "SUB") {
+        const flow = {
+          action,
+          targetKey: key,
+          days: action === "RENEW" ? 7 : 1,
+          hours: 0,
+          mins: 0
+        };
+        adminFlows.set(userId, flow);
+        await telegramApi("sendMessage", {
+          chat_id: chatId,
+          text: `تنظیم زمان برای کلید:\n${key}\nتایم فعلی: ${formatRemaining(rec.expiresAt)}\n\nمقدار مورد نظر را با دکمه‌ها انتخاب کن:`,
+          reply_markup: buildTimeBuilderKeyboard(flow)
+        });
+      }
+      return;
+    }
+
+    if (data.startsWith("t_")) {
+      const flow = adminFlows.get(userId);
+      if (!flow || !flow.targetKey) return;
+
+      if (data === "t_noop") return;
+
+      if (data === "t_d_-1") flow.days = Math.max(0, flow.days - 1);
+      else if (data === "t_d_+1") flow.days += 1;
+      else if (data === "t_d_+7") flow.days += 7;
+      else if (data === "t_h_-1") flow.hours = Math.max(0, flow.hours - 1);
+      else if (data === "t_h_+1") flow.hours = (flow.hours + 1) % 24;
+      else if (data === "t_h_+2") flow.hours = (flow.hours + 2) % 24;
+      else if (data === "t_m_set0") flow.mins = 0;
+      else if (data === "t_m_set15") flow.mins = 15;
+      else if (data === "t_m_set30") flow.mins = 30;
+      else if (data === "t_m_set60") {
+        flow.mins = 0;
+        flow.hours += 1;
+      } else if (data === "t_m_-5") flow.mins = Math.max(0, flow.mins - 5);
+      else if (data === "t_m_+5") {
+        flow.mins += 5;
+        if (flow.mins >= 60) {
+          flow.mins -= 60;
+          flow.hours += 1;
+        }
+      } else if (data === "t_m_+10") {
+        flow.mins += 10;
+        if (flow.mins >= 60) {
+          flow.mins -= 60;
+          flow.hours += 1;
+        }
+      } else if (data === "t_apply") {
+        const keys = readKeys();
+        const k = flow.targetKey;
+        if (!keys[k]) {
+          adminFlows.delete(userId);
+          await sendMainMenu(chatId, "کلید پیدا نشد.");
+          return;
+        }
+        const deltaMs = durationToMs(flow.days, flow.hours, flow.mins);
+        if (deltaMs <= 0) {
+          await telegramApi("sendMessage", {
+            chat_id: chatId,
+            text: "مقدار زمان باید بزرگ‌تر از صفر باشد.",
+            reply_markup: buildTimeBuilderKeyboard(flow)
+          });
+          return;
+        }
+
+        if (flow.action === "RENEW" || flow.action === "ADD") {
+          const base = Math.max(Date.now(), Number(keys[k].expiresAt || Date.now()));
+          keys[k].expiresAt = base + deltaMs;
+          keys[k].active = true;
+        } else if (flow.action === "SUB") {
+          keys[k].expiresAt = Math.max(Date.now(), Number(keys[k].expiresAt || Date.now()) - deltaMs);
+        }
+
+        writeKeys(keys);
+        adminFlows.delete(userId);
+        await sendMainMenu(
+          chatId,
+          `✅ انجام شد!\n• کلید: ${k}\n• تغییر اعمال‌شده: ${flow.days}d ${flow.hours}h ${flow.mins}m\n• تایم باقی‌مانده جدید: ${formatRemaining(keys[k].expiresAt)}`
+        );
+        return;
+      }
+
+      adminFlows.set(userId, flow);
+      await telegramApi("editMessageReplyMarkup", {
+        chat_id: chatId,
+        message_id: cb.message.message_id,
+        reply_markup: buildTimeBuilderKeyboard(flow)
+      }).catch(async () => {
+        await telegramApi("sendMessage", {
+          chat_id: chatId,
+          text: `انتخاب فعلی: ${flow.days} روز | ${flow.hours} ساعت | ${flow.mins} دقیقه`,
+          reply_markup: buildTimeBuilderKeyboard(flow)
+        });
+      });
+      return;
+    }
+
+    if (data === "menu_keys") {
+      const keys = readKeys();
+      const entries = Object.entries(keys);
+      const txt = entries.length
+        ? entries
+            .map(([k, v]) => `• ${k} | ${v.active ? "فعال" : "بسته"} | ${formatRemaining(v.expiresAt)}`)
+            .join("\n")
+        : "کلیدی ثبت نشده است.";
+      await sendMainMenu(chatId, `📋 لیست کلیدها:\n${txt}`);
+      return;
+    }
+
+    if (data === "menu_bin") {
+      const exists = fs.existsSync(defaultBinPath);
+      const size = exists ? fs.statSync(defaultBinPath).size : 0;
+      await sendMainMenu(
+        chatId,
+        `📦 وضعیت BIN:\nنام: default_profile.bin\nوضعیت: ${exists ? "موجود ✅" : "ناموجود ❌"}\nحجم: ${size} بایت\n\nبرای آپلود BIN جدید، یک فایل در چت بفرست.`
+      );
+    }
     return;
   }
 
@@ -503,10 +569,7 @@ app.post("/telegram/webhook", async (req, res) => {
 
   const chatId = String(msg.chat.id);
   const userId = String(msg.from?.id || "");
-
-  if (ADMIN_ID && userId !== ADMIN_ID) {
-    return;
-  }
+  if (ADMIN_ID && userId !== ADMIN_ID) return;
 
   if (msg.document && BOT_TOKEN) {
     const fileId = msg.document.file_id;
@@ -518,17 +581,16 @@ app.post("/telegram/webhook", async (req, res) => {
       const arrayBuf = await resp.arrayBuffer();
       const buffer = Buffer.from(arrayBuf);
       fs.writeFileSync(defaultBinPath, buffer);
-      await sendPanelMessage(
+      await sendMainMenu(
         chatId,
-        `فایل BIN جدید ذخیره شد!\nنام: default_profile.bin\nحجم: ${buffer.length} بایت`
+        `📦 فایل BIN جدید ذخیره شد!\nنام: default_profile.bin\nحجم: ${buffer.length} بایت`
       );
       return;
     }
   }
 
-  if (msg.text) {
-    await handleTextCommand(chatId, userId, msg.text);
-  }
+  // حتی اگر در گروه یا پیوی پیامی فرستاده شود، منوی دکمه‌ای همیشه در دسترس است
+  await sendMainMenu(chatId);
 });
 
 app.listen(PORT, async () => {
