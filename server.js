@@ -4,7 +4,8 @@ const path = require("path");
 const crypto = require("crypto");
 
 const app = express();
-app.use(express.json({ limit: "10mb" }));
+app.disable("x-powered-by");
+app.use(express.json({ limit: "64kb" }));
 
 const PORT = process.env.PORT || 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
@@ -14,6 +15,11 @@ const RENDER_EXTERNAL_URL = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/+
 
 const DATA_DIR = path.join(__dirname, "cloud_storage");
 const KEYS_FILE = path.join(DATA_DIR, "keys.json");
+
+const EXPIRED_TITLE = "منسوخ شده / انقضا تمام‌شده";
+const CLOSED_TITLE = "بسته شده / غیرفعال";
+const INVALID_TITLE = "نامعتبر / حذف‌شده";
+const ACTIVE_TITLE = "معتبر و فعال";
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -42,27 +48,85 @@ if (!fs.existsSync(defaultBinPath)) {
   fs.writeFileSync(defaultBinPath, Buffer.from("PHOENIX_CLOUD_BIN_V1", "utf8"));
 }
 
-// state per admin userId:
-// { action: 'CHECK'|'CLOSE'|'OPEN'|'DELETE'|'RENEW'|'ADD'|'SUB', targetKey?: string, days: number, hours: number, mins: number }
 const adminFlows = new Map();
+const verifyRateMap = new Map();
+
+function getClientIp(req, explicitIp = "") {
+  const cleanExplicit = String(explicitIp || "").replace(/[\r\n]/g, "").trim();
+  if (cleanExplicit) return cleanExplicit.slice(0, 64);
+  const forwarded = req.headers["x-forwarded-for"]?.toString().split(",")[0]?.trim();
+  const raw = forwarded || req.socket?.remoteAddress || "Unknown";
+  return String(raw).replace("::ffff:", "").slice(0, 64);
+}
+
+function isRateLimited(ipKey, maxHits = 25, windowMs = 60_000) {
+  const now = Date.now();
+  const entry = verifyRateMap.get(ipKey);
+  if (!entry || now > entry.resetAt) {
+    verifyRateMap.set(ipKey, { count: 1, resetAt: now + windowMs });
+    return false;
+  }
+  entry.count += 1;
+  if (entry.count > maxHits) return true;
+  return false;
+}
+
+function safeEqualString(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function findKeyRecord(keysObj, candidateKey) {
+  const clean = String(candidateKey || "").trim();
+  if (!clean || clean.length > 160) return null;
+  for (const k of Object.keys(keysObj)) {
+    if (safeEqualString(k, clean)) {
+      return { key: k, record: keysObj[k] };
+    }
+  }
+  return null;
+}
+
+function formatStageLabel(stageRaw) {
+  const s = String(stageRaw || "").trim().toLowerCase();
+  if (s === "overlay_menu" || s === "menu") {
+    return "توی منو (Overlay Menu)";
+  }
+  return "اول برنامه (App Launch)";
+}
 
 function readKeys() {
   const raw = JSON.parse(fs.readFileSync(KEYS_FILE, "utf8"));
+  let changed = false;
+  const now = Date.now();
   for (const k of Object.keys(raw)) {
     if (!raw[k].expiresAt) {
-      raw[k].expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
+      raw[k].expiresAt = now + 7 * 24 * 60 * 60 * 1000;
+      changed = true;
     }
+    if (raw[k].active && Number(raw[k].expiresAt) <= now) {
+      raw[k].active = false;
+      raw[k].statusTitle = EXPIRED_TITLE;
+      changed = true;
+    }
+  }
+  if (changed) {
+    fs.writeFileSync(KEYS_FILE, JSON.stringify(raw, null, 2));
   }
   return raw;
 }
 
 function writeKeys(data) {
-  fs.writeFileSync(KEYS_FILE, JSON.stringify(data, null, 2));
+  const tmpFile = `${KEYS_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2));
+  fs.renameSync(tmpFile, KEYS_FILE);
 }
 
 function formatRemaining(expiresAt) {
   const diffMs = Number(expiresAt || 0) - Date.now();
-  if (diffMs <= 0) return "0d 0h 0m (Expired)";
+  if (diffMs <= 0) return `0d 0h 0m (${EXPIRED_TITLE})`;
   const totalMins = Math.floor(diffMs / 60000);
   const days = Math.floor(totalMins / (60 * 24));
   const hours = Math.floor((totalMins % (60 * 24)) / 60);
@@ -182,27 +246,28 @@ app.get("/health", (req, res) => {
 });
 
 app.post("/api/log-entry", async (req, res) => {
+  const clientIp = getClientIp(req, req.body?.ip);
+  if (isRateLimited(`log:${clientIp}`, 40, 60_000)) {
+    return res.status(429).json({ ok: false, message: "Too many requests" });
+  }
+
   const {
     deviceName = "Unknown Device",
     brand = "Unknown",
     model = "Unknown",
     androidVersion = "Unknown",
     sdkInt = "",
-    ip = "",
     enteredAt = "",
-    extraInfo = ""
+    extraInfo = "",
+    stage = "app_start"
   } = req.body || {};
 
-  const clientIp =
-    ip ||
-    req.headers["x-forwarded-for"]?.toString().split(",")[0]?.trim() ||
-    req.socket?.remoteAddress ||
-    "Unknown";
-
+  const stageLabel = formatStageLabel(stage);
   const timeStr = enteredAt || new Date().toISOString();
 
   await sendToLogGroup(
     `📲 ورود جدید به برنامه\n` +
+      `• محل ورود: ${stageLabel}\n` +
       `• گوشی: ${deviceName} (${brand} / ${model})\n` +
       `• اندروید: ${androidVersion} (API ${sdkInt})\n` +
       `• IP: ${clientIp}\n` +
@@ -215,63 +280,67 @@ app.post("/api/log-entry", async (req, res) => {
 
 async function handleVerifyKeyRequest(req, res) {
   const body = req.body || {};
-  const key = String(body.key || "").trim();
-  const deviceInfo = String(body.deviceInfo || body.device_id || "Unknown Device").trim();
-  const ip =
-    String(body.ip || "") ||
-    req.headers["x-forwarded-for"]?.toString().split(",")[0]?.trim() ||
-    req.socket?.remoteAddress ||
-    "Unknown";
+  const rawKey = String(body.key || "").trim();
+  const deviceInfo = String(body.deviceInfo || body.device_id || "Unknown Device").trim().slice(0, 120);
+  const stageHeader = String(req.headers["x-client-stage"] || body.stage || "app_start").trim();
+  const stageLabel = formatStageLabel(stageHeader);
+  const ip = getClientIp(req, body.ip);
 
-  if (!key) {
+  if (isRateLimited(`verify:${ip}`, 30, 60_000)) {
+    return res.status(429).json({
+      valid: false,
+      status: "RATE_LIMITED",
+      key_title: "محدودیت موقت درخواست",
+      message: "تعداد درخواست‌ها زیاد است؛ کمی صبر کنید."
+    });
+  }
+
+  if (!rawKey || rawKey.length > 160) {
     return res.status(400).json({
       valid: false,
       status: "EMPTY",
-      message: "کلید لایسنس خالی است.",
+      key_title: INVALID_TITLE,
+      message: "کلید لایسنس خالی یا نامعتبر است.",
       messageEn: "License key is empty.",
-      messageFa: "کلید لایسنس خالی است."
+      messageFa: "کلید لایسنس خالی یا نامعتبر است."
     });
   }
 
   const keys = readKeys();
-  const record = keys[key];
+  const found = findKeyRecord(keys, rawKey);
 
-  if (!record) {
+  if (!found || !found.record) {
     await sendToLogGroup(
-      `❌ تلاش با کلید اشتباه\n` +
-        `• کلید: ${key}\n` +
+      `❌ تلاش با کلید اشتباه یا حذف‌شده\n` +
+        `• محل: ${stageLabel}\n` +
+        `• عنوان: ${INVALID_TITLE}\n` +
+        `• کلید: ${rawKey}\n` +
         `• دستگاه: ${deviceInfo}\n` +
         `• IP: ${ip}`
     );
     return res.status(401).json({
       valid: false,
       status: "INVALID",
-      message: "کلید واردشده اشتباه است یا در سیستم وجود ندارد.",
-      messageEn: "Invalid license key.",
-      messageFa: "کلید واردشده اشتباه است."
+      key_title: INVALID_TITLE,
+      message: `کلید ${INVALID_TITLE} است.`,
+      messageEn: "Invalid or deleted license key.",
+      messageFa: `کلید ${INVALID_TITLE} است.`
     });
   }
 
-  if (!record.active) {
-    await sendToLogGroup(
-      `🚫 تلاش با کلید بسته\n` +
-        `• کلید: ${key}\n` +
-        `• دستگاه: ${deviceInfo}\n` +
-        `• IP: ${ip}`
-    );
-    return res.status(403).json({
-      valid: false,
-      status: "CLOSED",
-      message: "این کلید بسته شده است.",
-      messageEn: "License key is disabled.",
-      messageFa: "این کلید بسته شده است."
-    });
-  }
-
+  const key = found.key;
+  const record = found.record;
   const remainingMs = Number(record.expiresAt || 0) - Date.now();
+
   if (remainingMs <= 0) {
+    keys[key].active = false;
+    keys[key].statusTitle = EXPIRED_TITLE;
+    writeKeys(keys);
+
     await sendToLogGroup(
-      `⌛ تلاش با کلید بدون تایم (منقضی)\n` +
+      `⌛ تلاش با کلید منقضی\n` +
+        `• محل: ${stageLabel}\n` +
+        `• عنوان: ${EXPIRED_TITLE}\n` +
         `• کلید: ${key}\n` +
         `• دستگاه: ${deviceInfo}\n` +
         `• IP: ${ip}`
@@ -279,17 +348,39 @@ async function handleVerifyKeyRequest(req, res) {
     return res.status(402).json({
       valid: false,
       status: "EXPIRED",
+      key_title: EXPIRED_TITLE,
       remaining: "0d 0h 0m",
       remainingFormatted: "0d 0h 0m",
-      message: "زمان اعتبار کلید شما تمام شده است.",
+      message: `کلید ${EXPIRED_TITLE} است.`,
       messageEn: "License time has expired.",
-      messageFa: "زمان اعتبار کلید شما تمام شده است."
+      messageFa: `کلید ${EXPIRED_TITLE} است.`
+    });
+  }
+
+  if (!record.active) {
+    await sendToLogGroup(
+      `🚫 تلاش با کلید بسته\n` +
+        `• محل: ${stageLabel}\n` +
+        `• عنوان: ${CLOSED_TITLE}\n` +
+        `• کلید: ${key}\n` +
+        `• دستگاه: ${deviceInfo}\n` +
+        `• IP: ${ip}`
+    );
+    return res.status(403).json({
+      valid: false,
+      status: "CLOSED",
+      key_title: CLOSED_TITLE,
+      message: `کلید ${CLOSED_TITLE} است.`,
+      messageEn: "License key is disabled.",
+      messageFa: `کلید ${CLOSED_TITLE} است.`
     });
   }
 
   const remText = formatRemaining(record.expiresAt);
   await sendToLogGroup(
     `✅ ورود موفق با کلید معتبر\n` +
+      `• محل: ${stageLabel}\n` +
+      `• عنوان: ${ACTIVE_TITLE}\n` +
       `• کلید: ${key}\n` +
       `• زمان باقی‌مانده: ${remText}\n` +
       `• دستگاه: ${deviceInfo}\n` +
@@ -299,6 +390,7 @@ async function handleVerifyKeyRequest(req, res) {
   return res.status(200).json({
     valid: true,
     status: "ACTIVE",
+    key_title: ACTIVE_TITLE,
     message: "لایسنس با موفقیت تایید شد.",
     plan: record.plan || "VIP",
     binName: record.binFile || "default_profile.bin",
@@ -330,6 +422,7 @@ async function finalizeCreatedKey(chatId, days, hours, mins) {
   const keys = readKeys();
   keys[newKey] = {
     active: true,
+    statusTitle: ACTIVE_TITLE,
     plan: "VIP",
     binFile: "default_profile.bin",
     expiresAt: Date.now() + ms
@@ -337,7 +430,7 @@ async function finalizeCreatedKey(chatId, days, hours, mins) {
   writeKeys(keys);
   await sendMainMenu(
     chatId,
-    `🔑 کلید جدید ساخته شد:\n${newKey}\n⏳ اعتبار اولیه: ${formatRemaining(keys[newKey].expiresAt)}`
+    `🔑 کلید جدید ساخته شد:\n${newKey}\n• عنوان: ${ACTIVE_TITLE}\n⏳ اعتبار اولیه: ${formatRemaining(keys[newKey].expiresAt)}`
   );
 }
 
@@ -439,31 +532,46 @@ app.post("/telegram/webhook", async (req, res) => {
       const rec = keys[key];
 
       if (!rec) {
-        await sendMainMenu(chatId, "کلید پیدا نشد.");
+        await sendMainMenu(chatId, `کلید ${INVALID_TITLE} است یا پیدا نشد.`);
         return;
       }
 
       if (action === "CHECK") {
         adminFlows.delete(userId);
+        const statusTitle =
+          Number(rec.expiresAt || 0) <= Date.now()
+            ? EXPIRED_TITLE
+            : rec.active
+              ? ACTIVE_TITLE
+              : CLOSED_TITLE;
         await sendMainMenu(
           chatId,
-          `🔍 وضعیت کلید:\n• کلید: ${key}\n• وضعیت: ${rec.active ? "فعال ✅" : "بسته 🚫"}\n• تایم باقی‌مانده: ${formatRemaining(rec.expiresAt)}`
+          `🔍 وضعیت کلید:\n• کلید: ${key}\n• عنوان: ${statusTitle}\n• وضعیت: ${rec.active ? "فعال ✅" : "بسته 🚫"}\n• تایم باقی‌مانده: ${formatRemaining(rec.expiresAt)}`
         );
       } else if (action === "CLOSE") {
         adminFlows.delete(userId);
         keys[key].active = false;
+        keys[key].statusTitle = CLOSED_TITLE;
         writeKeys(keys);
-        await sendMainMenu(chatId, `🚫 کلید بسته شد:\n${key}`);
+        await sendMainMenu(chatId, `🚫 کلید بسته شد:\n${key}\n• عنوان: ${CLOSED_TITLE}`);
       } else if (action === "OPEN") {
         adminFlows.delete(userId);
+        if (Number(keys[key].expiresAt || 0) <= Date.now()) {
+          keys[key].active = false;
+          keys[key].statusTitle = EXPIRED_TITLE;
+          writeKeys(keys);
+          await sendMainMenu(chatId, `⌛ کلید منقضی است:\n${key}\n• عنوان: ${EXPIRED_TITLE}\nابتدا تایم آن را تمدید کن.`);
+          return;
+        }
         keys[key].active = true;
+        keys[key].statusTitle = ACTIVE_TITLE;
         writeKeys(keys);
-        await sendMainMenu(chatId, `🔓 کلید باز شد:\n${key}\n• تایم باقی‌مانده: ${formatRemaining(keys[key].expiresAt)}`);
+        await sendMainMenu(chatId, `🔓 کلید باز شد:\n${key}\n• عنوان: ${ACTIVE_TITLE}\n• تایم باقی‌مانده: ${formatRemaining(keys[key].expiresAt)}`);
       } else if (action === "DELETE") {
         adminFlows.delete(userId);
         delete keys[key];
         writeKeys(keys);
-        await sendMainMenu(chatId, `🗑 کلید حذف شد:\n${key}`);
+        await sendMainMenu(chatId, `🗑 کلید حذف شد:\n${key}\n• عنوان: ${INVALID_TITLE}`);
       } else if (action === "RENEW" || action === "ADD" || action === "SUB") {
         const flow = {
           action,
@@ -518,7 +626,7 @@ app.post("/telegram/webhook", async (req, res) => {
         const k = flow.targetKey;
         if (!keys[k]) {
           adminFlows.delete(userId);
-          await sendMainMenu(chatId, "کلید پیدا نشد.");
+          await sendMainMenu(chatId, `کلید ${INVALID_TITLE} است یا پیدا نشد.`);
           return;
         }
         const deltaMs = durationToMs(flow.days, flow.hours, flow.mins);
@@ -535,6 +643,7 @@ app.post("/telegram/webhook", async (req, res) => {
           const base = Math.max(Date.now(), Number(keys[k].expiresAt || Date.now()));
           keys[k].expiresAt = base + deltaMs;
           keys[k].active = true;
+          keys[k].statusTitle = ACTIVE_TITLE;
         } else if (flow.action === "SUB") {
           keys[k].expiresAt = Math.max(Date.now(), Number(keys[k].expiresAt || Date.now()) - deltaMs);
         }
@@ -543,7 +652,7 @@ app.post("/telegram/webhook", async (req, res) => {
         adminFlows.delete(userId);
         await sendMainMenu(
           chatId,
-          `✅ انجام شد!\n• کلید: ${k}\n• تغییر اعمال‌شده: ${flow.days}d ${flow.hours}h ${flow.mins}m\n• تایم باقی‌مانده جدید: ${formatRemaining(keys[k].expiresAt)}`
+          `✅ انجام شد!\n• کلید: ${k}\n• عنوان: ${keys[k].active ? ACTIVE_TITLE : CLOSED_TITLE}\n• تغییر اعمال‌شده: ${flow.days}d ${flow.hours}h ${flow.mins}m\n• تایم باقی‌مانده جدید: ${formatRemaining(keys[k].expiresAt)}`
         );
         return;
       }
@@ -568,7 +677,15 @@ app.post("/telegram/webhook", async (req, res) => {
       const entries = Object.entries(keys);
       const txt = entries.length
         ? entries
-            .map(([k, v]) => `• ${k} | ${v.active ? "فعال" : "بسته"} | ${formatRemaining(v.expiresAt)}`)
+            .map(([k, v]) => {
+              const title =
+                Number(v.expiresAt || 0) <= Date.now()
+                  ? EXPIRED_TITLE
+                  : v.active
+                    ? ACTIVE_TITLE
+                    : CLOSED_TITLE;
+              return `• ${k} | ${title} | ${formatRemaining(v.expiresAt)}`;
+            })
             .join("\n")
         : "کلیدی ثبت نشده است.";
       await sendMainMenu(chatId, `📋 لیست کلیدها:\n${txt}`);
@@ -611,7 +728,6 @@ app.post("/telegram/webhook", async (req, res) => {
     }
   }
 
-  // حتی اگر در گروه یا پیوی پیامی فرستاده شود، منوی دکمه‌ای همیشه در دسترس است
   await sendMainMenu(chatId);
 });
 
